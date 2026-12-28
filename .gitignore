@@ -1,0 +1,9 @@
+.vs/
+bin/
+obj/
+*.user
+*.suo
+.local/
+*.zip
+*.log
+__pycache__/
