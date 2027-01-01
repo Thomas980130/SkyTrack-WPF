@@ -25,6 +25,12 @@ T1,D,XX,測試航空, 123,B1,2026-12-28,23:50:00,2026-12-29,00:12:00,AAA,"City, 
 T2,A,XX,測試航空, 124,B2,2026-12-28,05:30:00,,,BBB,City,測試,取消,A320,,05,,,
 """;
         var test = Flights.Parse(sample);
+        var outbound = new BoardRow(test[0]);
+        Check(outbound.TimeLeft(test[0].Scheduled).Contains("00:22:00"), "overnight countdown");
+        Check(outbound.CopyText().Contains("XX123") && outbound.CopyText().Contains("B1") &&
+            outbound.CopyText().Contains("2026/12/29 00:12"), "copy content");
+        Check(!new BoardRow(test[1]).Pending && !new BoardRow(test[0] with { Status = "出發" }).Pending, "exclude finished");
+        Check(new BoardRow(test[0] with { Estimated = null }).TimeLeft(test[0].Scheduled.AddMinutes(-1)).Contains("表訂起飛還有 00:01:00"), "scheduled fallback");
         Check(test.Count == 2 && test[0].English == "City, West", "quoted CSV");
         Check(test[0].Minutes == 22 && test[1].Minutes == null, "midnight + cancellation");
         Check(test[0].Matches("xx123") && !test[1].Matches("xx123"), "search");
@@ -41,7 +47,7 @@ T2,A,XX,測試航空, 124,B2,2026-12-28,05:30:00,,,BBB,City,測試,取消,A320,,
             {
                 T Find<T>(string name) => (T)w.FindName(name);
                 var board = Find<DataGrid>("Board");
-                for (int i = 0; i < 100 && !Find<Button>("Refresh").IsEnabled; i++) await Task.Delay(250);
+                for (int i = 0; i < 100 && board.Items.Count == 0; i++) await Task.Delay(250);
                 Console.WriteLine(Find<TextBlock>("Message").Text); Check(board.Items.Count > 0, "flight board loaded");
                 Console.WriteLine(Find<TextBlock>("Sync").Text + " / " + board.Items.Count);
                 async Task Capture(string name)
@@ -53,11 +59,27 @@ T2,A,XX,測試航空, 124,B2,2026-12-28,05:30:00,,,BBB,City,測試,取消,A320,,
                     bmp.Render(surface);
                     var encoder = new PngBitmapEncoder();
                     encoder.Frames.Add(BitmapFrame.Create(bmp));
-                    Directory.CreateDirectory("docs");
-                    using var output = File.Create(Path.Combine("docs", name + ".png"));
+                    Directory.CreateDirectory("output/basic");
+                    using var output = File.Create(Path.Combine("output/basic", name + ".png"));
                     encoder.Save(output);
                 }
                 await Capture("board");
+                var period = Find<ComboBox>("Period");
+                var pending = Find<CheckBox>("Pending");
+                var total = board.Items.Count;
+                int sum = 0;
+                for (int i = 1; i <= 4; i++)
+                {
+                    period.SelectedIndex = i;
+                    sum += board.Items.Count;
+                    Check(board.Items.Cast<BoardRow>().All(r => r.F.Scheduled.Hour / 6 == i - 1), $"period {i}");
+                }
+                Check(sum == total, "full day coverage");
+                period.SelectedIndex = 0;
+                pending.IsChecked = true;
+                Check(board.Items.Cast<BoardRow>().All(r => r.Pending), "pending filter");
+                if (board.Items.Count > 0) await Capture("pending");
+                pending.IsChecked = false;
                 var mode = Find<ComboBox>("Mode");
                 mode.SelectedIndex = 1;
                 Find<ComboBox>("Direction").SelectedIndex = 2;

@@ -15,6 +15,33 @@ namespace SkyTrack;
 public sealed class BoardRow(Flight flight) : INotifyPropertyChanged
 {
     public Flight F { get; } = flight;
+    public bool Completed => F.Status is "出發" or "已出發" or "已起飛" or "已到" or "已抵達" or "已降落";
+    public bool Pending => !Completed && F.Status is not ("取消" or "已取消");
+    public string StatusColor => F.Status switch
+    {
+        "準時" => "DarkGreen",
+        "延遲" or "延誤" or "改時" => "#B34D00",
+        "取消" or "已取消" => "Firebrick",
+        _ => Completed ? "DimGray" : "Black"
+    };
+
+    public string TimeLeft(DateTime now)
+    {
+        if (!Pending) return Completed ? (F.Direction == "出境" ? "已出發" : "已抵達") : "航班已取消";
+        var remaining = (F.Estimated ?? F.Scheduled) - now;
+        string basis = F.Estimated.HasValue ? "預計" : "表訂";
+        string action = F.Direction == "出境" ? "起飛" : "抵達";
+        if (remaining <= TimeSpan.Zero) return $"已過{basis}{action}時間，等待機場更新";
+        return $"距{basis}{action}還有 {(int)remaining.TotalHours:00}:{remaining.Minutes:00}:{remaining.Seconds:00}";
+    }
+
+    public string CopyText()
+    {
+        string estimate = F.Estimated?.ToString("yyyy/MM/dd HH:mm") ?? "—";
+        string gate = string.IsNullOrWhiteSpace(F.Gate) ? "—" : F.Gate;
+        return $"{F.Number} {F.Airline}（{F.Direction}） {F.Status}\n{F.Route}  {F.City}\n" +
+               $"表訂：{F.Scheduled:yyyy/MM/dd HH:mm}\n預計：{estimate}\n航廈：{F.Terminal}　機門：{gate}";
+    }
     public event PropertyChangedEventHandler? PropertyChanged;
     private bool marked;
     public bool Checked
@@ -28,6 +55,7 @@ public partial class MainWindow : Window
 {
     private static readonly HttpClient Client = new() { Timeout = TimeSpan.FromSeconds(18), DefaultRequestHeaders = { { "User-Agent", "SkyTrack/1.0 (Windows; WPF)" }, { "Accept", "text/csv, application/octet-stream, */*" } } };
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMinutes(5) };
+    private readonly DispatcherTimer clock = new() { Interval = TimeSpan.FromSeconds(1) };
     private readonly string folder;
     private readonly Func<Task<string>> download;
     private readonly HashSet<string> favorites = [];
@@ -52,21 +80,20 @@ public partial class MainWindow : Window
         Direction.SelectedIndex = Mode.SelectedIndex = 0;
         try { if (File.Exists(StarsPath)) favorites.UnionWith(File.ReadAllLines(StarsPath)); }
         catch (Exception e) { Notice("無法讀取收藏", e); }
-        timer.Tick += async (_, _) => { if (Auto.IsChecked == true) await LoadAsync(); };
-        Closed += (_, _) => timer.Stop();
-        Loaded += async (_, _) => { await LoadAsync(); timer.Start(); };
+        timer.Tick += async (_, _) => await LoadAsync();
+        clock.Tick += (_, _) => UpdateCountdown();
+        Closed += (_, _) => { timer.Stop(); clock.Stop(); };
+        Loaded += async (_, _) => { timer.Start(); clock.Start(); await LoadAsync(); };
     }
 
     private void Notice(string title, Exception e) =>
         MessageBox.Show(this, e.Message, title, MessageBoxButton.OK, MessageBoxImage.Warning);
-    private async void Reload(object sender, RoutedEventArgs e) => await LoadAsync();
 
     // 成功解析整份 CSV 後才取代上一次的資料。
     private async Task LoadAsync()
     {
         if (loading) return;
         loading = true;
-        Refresh.IsEnabled = false;
         Sync.Text = "正在讀取…";
         try
         {
@@ -91,12 +118,12 @@ public partial class MainWindow : Window
             {
                 if (rows.Count == 0 && File.Exists(CachePath)) Display(Flights.Parse(File.ReadAllText(CachePath)));
                 if (rows.Count != 0)
-                    Message.Text = $"更新失敗，保留上次資料（表訂 {rows[0].F.Scheduled:yyyy/MM/dd}），請按立即更新重試。";
-                else Empty.Text = "沒有可用資料，請確認網路後按立即更新";
+                    Message.Text = $"更新失敗，保留上次資料（表訂 {rows[0].F.Scheduled:yyyy/MM/dd}），5 分鐘後自動重試。";
+                else Empty.Text = "沒有可用資料，請確認網路，5 分鐘後自動重試。";
             }
             catch (Exception) { Empty.Text = "無法讀取快取，請連線後重試"; }
         }
-        finally { Refresh.IsEnabled = true; loading = false; }
+        finally { loading = false; }
     }
 
     private static void Options(ComboBox box, string title, IEnumerable<string> values)
@@ -131,6 +158,8 @@ public partial class MainWindow : Window
         ready = false;
         Query.Clear();
         OnlyStars.IsChecked = false;
+        Pending.IsChecked = false;
+        Period.SelectedIndex = 0;
         Direction.SelectedIndex = Terminal.SelectedIndex = Status.SelectedIndex = Company.SelectedIndex = 0;
         ready = true;
         Apply();
@@ -140,10 +169,11 @@ public partial class MainWindow : Window
     private static bool Accept(ComboBox box, string value) => box.SelectedIndex <= 0 || box.SelectedItem as string == value;
     private void Apply()
     {
-        Hint.Visibility = Query.Text.Length == 0 ? Visibility.Visible : Visibility.Hidden;
         var selected = (Board.SelectedItem as BoardRow)?.F.Key;
         visible = rows.Where(r => Accept(Direction, r.F.Direction) && Accept(Terminal, r.F.Terminal)
             && Accept(Status, r.F.Status) && Accept(Company, r.F.Airline) && r.F.Matches(Query.Text)
+            && (Period.SelectedIndex <= 0 || r.F.Scheduled.Hour / 6 + 1 == Period.SelectedIndex)
+            && (Pending.IsChecked != true || r.Pending)
             && (OnlyStars.IsChecked != true || favorites.Contains(r.F.Number))).ToList();
         Board.ItemsSource = visible;
         Board.SelectedItem = visible.FirstOrDefault(r => r.F.Key == selected) ?? visible.FirstOrDefault();
@@ -159,6 +189,7 @@ public partial class MainWindow : Window
     {
         var f = (Board.SelectedItem as BoardRow)?.F;
         Ticket.DataContext = f;
+        UpdateCountdown();
         Ticket.Visibility = f == null ? Visibility.Collapsed : Visibility.Visible;
         Pick.Visibility = f == null ? Visibility.Visible : Visibility.Collapsed;
         if (f == null) return;
@@ -170,6 +201,25 @@ public partial class MainWindow : Window
             (f.Direction == "入境" ? $"行李轉盤 {Val(f.Belt)}" : $"報到櫃台 {Val(f.Counter)}");
         Movement.Text = $"{f.Scheduled:MM/dd}   {Val(f.Aircraft)}   ·   {f.Status}  {f.Movement}";
         Movement.ToolTip = $"表訂 {f.Scheduled:yyyy/MM/dd HH:mm:ss}\n預計 {f.Estimated:yyyy/MM/dd HH:mm:ss}\n{Movement.Text}";
+    }
+
+    private void UpdateCountdown()
+    {
+        Countdown.Text = (Board.SelectedItem as BoardRow)?.TimeLeft(TaiwanNow) ?? "";
+    }
+
+    private void CopyFlight(object sender, RoutedEventArgs e)
+    {
+        if (Board.SelectedItem is not BoardRow row) return;
+        try
+        {
+            Clipboard.SetText(row.CopyText());
+            Message.Text = $"已複製 {row.F.Number} 航班資訊，可按 Ctrl + V 貼上。";
+        }
+        catch (System.Runtime.InteropServices.ExternalException)
+        {
+            Message.Text = "剪貼簿忙碌中，請稍後再試。";
+        }
     }
 
     private void Favorite(object sender, RoutedEventArgs e)
